@@ -8,6 +8,16 @@ export const nodeFs: CacheFs = {
   readFile: fs.promises.readFile,
   readFileSync: fs.readFileSync,
   writeFile: (f, d) => fs.promises.writeFile(f, d),
+  replaceFile: async (f, d) => {
+    const temporary = `${f}.${randomUUID()}.tmp`
+    try {
+      await fs.promises.writeFile(temporary, d)
+      await fs.promises.rename(temporary, f)
+    } catch (error) {
+      await fs.promises.unlink(temporary).catch(() => {})
+      throw error
+    }
+  },
   writeFileAtomic: async (f, d) => {
     const temporary = `${f}.${randomUUID()}.tmp`
     try {

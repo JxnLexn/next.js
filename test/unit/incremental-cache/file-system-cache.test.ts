@@ -266,6 +266,92 @@ describe('FileSystemCache route-scoped build seeds', () => {
     isFallback: false,
   } as const
 
+  const redirect = {
+    kind: CachedRouteKind.REDIRECT,
+    props: {
+      pageProps: {
+        __N_REDIRECT: '/new',
+        __N_REDIRECT_STATUS: 308,
+        __N_REDIRECT_BASE_PATH: false,
+      },
+      __N_SSG: true,
+    },
+  } as const
+
+  it('does not let a concurrent seed read undo the first redirect', async () => {
+    const { key } = await writeSeed()
+    const writer = createCache(true, {
+      ...nodeFs,
+      replaceFile: async (file, contents) => {
+        await nodeFs.replaceFile!(file, contents)
+        await createCache().get(key, getContext)
+      },
+    })
+    await writer.set(key, redirect, {})
+    expect((await createCache().get(key, getContext))?.value).toEqual(redirect)
+  })
+
+  it('serves a complete page during a concurrent redirect write', async () => {
+    const { key } = await writeSeed()
+    const previous = await createCache().get(key, getContext)
+    const writer = createCache(true, {
+      ...nodeFs,
+      replaceFile: async (file, contents) => {
+        expect(await createCache().get(key, getContext)).toEqual(previous)
+        await nodeFs.replaceFile!(file, contents)
+      },
+    })
+    await writer.set(key, redirect, {})
+    expect((await createCache().get(key, getContext))?.value).toEqual(redirect)
+  })
+
+  it('preserves the previous page if publishing a redirect fails', async () => {
+    const { key } = await writeSeed()
+    await createCache().get(key, getContext)
+    const previous = await createCache().get(key, getContext)
+    const writer = createCache(true, {
+      ...nodeFs,
+      writeFile: async (file, contents) => {
+        if (file.endsWith('.meta')) throw new Error('injected metadata failure')
+        await nodeFs.writeFile(file, contents)
+      },
+      replaceFile: async () => {
+        throw new Error('injected metadata failure')
+      },
+    })
+    await expect(writer.set(key, redirect, {})).rejects.toThrow(
+      'injected metadata failure'
+    )
+    expect(await createCache().get(key, getContext)).toEqual(previous)
+  })
+
+  it('replaces a redirect with notFound and then a page across disk reads', async () => {
+    const { key } = await writeSeed()
+    const cacheControl = { revalidate: 60, expire: 120 }
+    await createCache().set(key, redirect, { cacheControl })
+    expect(await createCache().get(key, getContext)).toMatchObject({
+      value: redirect,
+      cacheControl,
+      lastModified: expect.any(Number),
+    })
+    await createCache().set(key, null, {
+      cacheControl: { revalidate: 10, expire: 20 },
+    })
+    expect(await createCache().get(key, getContext)).toMatchObject({
+      value: null,
+      cacheControl: { revalidate: 10, expire: 20 },
+    })
+    const page = {
+      kind: CachedRouteKind.PAGES,
+      html: 'new page',
+      pageData: { pageProps: { title: 'new page' } },
+      headers: undefined,
+      status: undefined,
+    } as const
+    await createCache().set(key, page, { cacheControl })
+    expect((await createCache().get(key, getContext))?.value).toEqual(page)
+  })
+
   it('normalizes the cache root before reading and promoting a build seed', async () => {
     const { key } = await writeSeed()
     const cache = new FileSystemCache({
@@ -466,9 +552,9 @@ describe('FileSystemCache route-scoped build seeds', () => {
     const scopedMeta = `${join(serverDistDir, key)}.meta`
     const failingFs: CacheFs = {
       ...nodeFs,
-      writeFile: async (...args: Parameters<typeof nodeFs.writeFile>) => {
-        if (args[0] === scopedMeta) throw new Error('injected meta failure')
-        return nodeFs.writeFile(...args)
+      writeFileAtomic: async (file, contents) => {
+        if (file === scopedMeta) throw new Error('injected meta failure')
+        return nodeFs.writeFileAtomic!(file, contents)
       },
     }
     const cache = createCache(true, failingFs)
@@ -519,8 +605,10 @@ describe('FileSystemCache route-scoped build seeds', () => {
       writeFileAtomic: async (
         ...args: Parameters<NonNullable<typeof nodeFs.writeFileAtomic>>
       ) => {
-        markPublicationStarted()
-        await publicationGate
+        if (args[0] === `${join(serverDistDir, key)}.html`) {
+          markPublicationStarted()
+          await publicationGate
+        }
         return nodeFs.writeFileAtomic!(...args)
       },
     }
@@ -555,6 +643,7 @@ describe('FileSystemCache route-scoped build seeds', () => {
         ...args: Parameters<NonNullable<typeof nodeFs.writeFileAtomic>>
       ) => {
         const [target, data] = args
+        if (target.endsWith('.meta')) return nodeFs.writeFileAtomic!(...args)
         await fs.writeFile(
           `${target}.partial`,
           Buffer.from(data).subarray(0, 2)
@@ -632,5 +721,43 @@ describe('FileSystemCache route-scoped build seeds', () => {
 
     expect((await cache.get(key, getContext))?.value).toBeNull()
     await expect(fs.stat(`${join(serverDistDir, key)}.html`)).rejects.toThrow()
+  })
+
+  it('evicts the previous page when a redirect exceeds the memory limit', async () => {
+    const key = getRouteCacheKey('/posts/large-redirect', owner)
+    const cache = createCache(true, nodeFs, 1024)
+    await cache.set(
+      key,
+      {
+        kind: CachedRouteKind.PAGES,
+        html: 'old page',
+        pageData: {},
+        headers: undefined,
+        status: undefined,
+      },
+      {}
+    )
+    const writer = createCache(
+      true,
+      {
+        ...nodeFs,
+        replaceFile: async (file, contents) => {
+          await cache.get(key, getContext)
+          await nodeFs.replaceFile!(file, contents)
+        },
+      },
+      1024
+    )
+    const largeRedirect = {
+      ...redirect,
+      props: {
+        pageProps: {
+          ...redirect.props.pageProps,
+          __N_REDIRECT: '/' + 'x'.repeat(1024),
+        },
+      },
+    }
+    await writer.set(key, largeRedirect, {})
+    expect((await cache.get(key, getContext))?.value).toEqual(largeRedirect)
   })
 })

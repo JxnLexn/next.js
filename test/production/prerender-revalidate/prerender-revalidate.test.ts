@@ -54,6 +54,32 @@ describe('[regression] production mode and incremental cache size exceeded', () 
     env: { __NEXT_TEST_MAX_ISR_CACHE: '1' },
   })
 
+  it('should serve a redirect from disk after on-demand revalidation', async () => {
+    expect(await next.render('/redirect')).toContain('Original page')
+    expect((await next.fetch('/api/revalidate')).status).toBe(200)
+
+    const res = await next.fetch('/redirect', { redirect: 'manual' })
+    expect(res.status).toBe(307)
+    expect(res.headers.get('location')).toBe('/named')
+
+    const data = await next.fetch(`/_next/data/${next.buildId}/redirect.json`)
+    expect((await data.json()).pageProps).toMatchObject({
+      __N_REDIRECT: '/named',
+      __N_REDIRECT_STATUS: 307,
+    })
+
+    await next.patchFile('redirect-not-found', '')
+    expect((await next.fetch('/api/revalidate')).status).toBe(200)
+    expect((await next.fetch('/redirect', { redirect: 'manual' })).status).toBe(
+      404
+    )
+    const missing = await next.fetch(
+      `/_next/data/${next.buildId}/redirect.json`
+    )
+    expect(missing.status).toBe(404)
+    expect(await missing.json()).toEqual({ notFound: true })
+  })
+
   function runTests(route: string) {
     it(`[${route}] should regenerate page when revalidate time exceeded`, async () => {
       const initialHtml = await next.render(route)

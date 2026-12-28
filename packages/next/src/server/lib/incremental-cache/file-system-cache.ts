@@ -7,6 +7,7 @@ import {
   CachedRouteKind,
   IncrementalCacheKind,
   type CachedFetchValue,
+  type CachedRedirectValue,
   type IncrementalCacheValue,
   type GetIncrementalResponseCacheHandlerContext,
   type SetIncrementalFetchCacheContext,
@@ -32,6 +33,16 @@ import { getMemoryCache } from './memory-cache.external'
  * written before it was stored, which fall back to the file's mtime.
  */
 type StoredFetchValue = CachedFetchValue & { lastModified?: number }
+
+// Only runtime Pages entries can replace the HTML and JSON pair with a
+// redirect or a cached notFound. Absence of the field means a regular page.
+type PagesMetadata = Pick<
+  RouteMetadata,
+  'cacheControl' | 'routeCacheLastModified'
+> &
+  Partial<Pick<RouteMetadata, 'headers' | 'status'>> & {
+    pagesResult?: CachedRedirectValue | null
+  }
 
 type FileSystemCacheContext = Omit<
   CacheHandlerContext,
@@ -240,6 +251,47 @@ export default class FileSystemCache implements CacheHandler {
             },
             cacheControl: meta.cacheControl,
           }
+        } else if (kind === IncrementalCacheKind.PAGES) {
+          const htmlPath = this.getFilePath(`${readKey}.html`, kind)
+          // Read metadata first. When a redirect becomes a page, the HTML and
+          // JSON must both be ready before readers switch back to them.
+          const meta: PagesMetadata = JSON.parse(
+            await this.fs.readFile(
+              this.getFilePath(`${readKey}${NEXT_META_SUFFIX}`, kind),
+              'utf8'
+            )
+          )
+          const lastModified =
+            meta.routeCacheLastModified ??
+            (await this.fs.stat(htmlPath)).mtime.getTime()
+          if (meta.pagesResult !== undefined) {
+            data = {
+              value: meta.pagesResult,
+              lastModified,
+              cacheControl: meta.cacheControl,
+            }
+          } else {
+            const html = await this.fs.readFile(htmlPath, 'utf8')
+            const pageData = ctx.isFallback
+              ? {}
+              : JSON.parse(
+                  await this.fs.readFile(
+                    this.getFilePath(`${readKey}${NEXT_DATA_SUFFIX}`, kind),
+                    'utf8'
+                  )
+                )
+            data = {
+              lastModified,
+              value: {
+                kind: CachedRouteKind.PAGES,
+                html,
+                pageData,
+                headers: meta.headers,
+                status: meta.status,
+              },
+              cacheControl: meta.cacheControl,
+            }
+          }
         } else {
           const filePath = this.getFilePath(
             kind === IncrementalCacheKind.FETCH ? readKey : `${readKey}.html`,
@@ -347,38 +399,6 @@ export default class FileSystemCache implements CacheHandler {
                 headers: meta?.headers,
                 status: meta?.status,
                 segmentData: maybeSegmentData,
-              },
-              cacheControl: meta?.cacheControl,
-            }
-          } else if (kind === IncrementalCacheKind.PAGES) {
-            const meta: RouteMetadata = JSON.parse(
-              await this.fs.readFile(
-                filePath.replace(/\.html$/, NEXT_META_SUFFIX),
-                'utf8'
-              )
-            )
-            let pageData: string | object = {}
-
-            if (!ctx.isFallback) {
-              pageData = JSON.parse(
-                await this.fs.readFile(
-                  this.getFilePath(
-                    `${readKey}${NEXT_DATA_SUFFIX}`,
-                    IncrementalCacheKind.PAGES
-                  ),
-                  'utf8'
-                )
-              )
-            }
-
-            data = {
-              lastModified: meta.routeCacheLastModified ?? mtime.getTime(),
-              value: {
-                kind: CachedRouteKind.PAGES,
-                html: fileData,
-                pageData,
-                headers: meta?.headers,
-                status: meta?.status,
               },
               cacheControl: meta?.cacheControl,
             }
@@ -590,7 +610,22 @@ export default class FileSystemCache implements CacheHandler {
         NEXT_META_SUFFIX
       )
       await this.fs.mkdir(path.dirname(metaPath))
-      await this.fs.writeFile(metaPath, JSON.stringify(meta))
+      if (kind === IncrementalCacheKind.PAGES) {
+        // A runtime redirect can publish its metadata before its primary
+        // marker exists. A concurrent seed promotion must never overwrite it.
+        const contents = JSON.stringify(meta)
+        const created = await writeFileAtomic.call(this.fs, metaPath, contents)
+        if (
+          !created &&
+          (await this.fs.readFile(metaPath, 'utf8')) !== contents
+        ) {
+          // The seed also lost the race for the in-memory entry.
+          state.version++
+          return
+        }
+      } else {
+        await this.fs.writeFile(metaPath, JSON.stringify(meta))
+      }
       if (state.version !== version || this.fs.existsSync(primaryPath)) return
 
       await writeFileAtomic.call(
@@ -613,6 +648,16 @@ export default class FileSystemCache implements CacheHandler {
     }
   }
 
+  private async publishPagesMetadata(htmlPath: string, meta: PagesMetadata) {
+    const file = htmlPath.replace(/\.html$/, NEXT_META_SUFFIX)
+    const contents = JSON.stringify(meta)
+    if (this.fs.replaceFile) {
+      await this.fs.replaceFile(file, contents)
+    } else {
+      await this.fs.writeFile(file, contents)
+    }
+  }
+
   public async set(
     key: string,
     data: IncrementalCacheValue | null,
@@ -629,19 +674,62 @@ export default class FileSystemCache implements CacheHandler {
     // would fall back to the file's mtime, which is wall-clock time.
     const lastModified = Math.floor(performance.timeOrigin + performance.now())
 
-    FileSystemCache.memoryCache?.set(key, {
-      value: data,
-      lastModified,
-      cacheControl,
-    })
+    const isPagesResponse =
+      data?.kind === CachedRouteKind.REDIRECT ||
+      data?.kind === CachedRouteKind.PAGES
+    function updateMemoryCache() {
+      const cache = FileSystemCache.memoryCache
+      if (!cache) return
+      const stored = cache.set(key, { value: data, lastModified, cacheControl })
+      // Oversized replacements leave the old value in the LRU. Evict it
+      // only once a reader can load the new response from disk.
+      if (!stored && isPagesResponse) cache.remove(key)
+    }
+
+    if (!isPagesResponse || !this.flushToDisk) updateMemoryCache()
 
     if (FileSystemCache.debug) {
       console.log('FileSystemCache: set', key)
     }
 
-    if (!this.flushToDisk || !data) return
+    if (!this.flushToDisk) return
 
     await seedState?.promotion
+
+    if (
+      data?.kind === CachedRouteKind.REDIRECT ||
+      (data === null &&
+        !ctx.fetchCache &&
+        key.startsWith(
+          `/${ROUTE_CACHE_DIRECTORY}/${IncrementalCacheKind.PAGES}/`
+        ))
+    ) {
+      const htmlPath = this.getFilePath(
+        `${key}.html`,
+        IncrementalCacheKind.PAGES
+      )
+      // Negative entries without a scoped response remain memory-only.
+      if (data === null && !this.fs.existsSync(htmlPath)) return
+      await this.fs.mkdir(path.dirname(htmlPath))
+      // Publish the entire response together. Do not truncate a previous page
+      // while readers can still observe its metadata.
+      await this.publishPagesMetadata(htmlPath, {
+        pagesResult: data,
+        cacheControl,
+        routeCacheLastModified: lastModified,
+      })
+      // A scoped primary prevents the immutable build seed from resurfacing.
+      if (!this.fs.existsSync(htmlPath)) {
+        if (this.fs.writeFileAtomic) {
+          await this.fs.writeFileAtomic(htmlPath, '')
+        } else {
+          await this.fs.writeFile(htmlPath, '')
+        }
+      }
+      if (isPagesResponse) updateMemoryCache()
+      return
+    }
+    if (!data) return
 
     // Create a new writer that will prepare to write all the files to disk
     // after their containing directory is created.
@@ -732,19 +820,15 @@ export default class FileSystemCache implements CacheHandler {
           JSON.stringify(meta)
         )
       } else {
-        const meta: RouteMetadata = {
+        await writer.wait()
+        await this.publishPagesMetadata(htmlPath, {
           headers: data.headers,
           status: data.status,
-          postponed: undefined,
-          segmentPaths: undefined,
-          prefetchHints: undefined,
           cacheControl,
           routeCacheLastModified: lastModified,
-        }
-        writer.append(
-          htmlPath.replace(/\.html$/, NEXT_META_SUFFIX),
-          JSON.stringify(meta)
-        )
+        })
+        updateMemoryCache()
+        return
       }
     } else if (data.kind === CachedRouteKind.FETCH) {
       const filePath = this.getFilePath(key, IncrementalCacheKind.FETCH)

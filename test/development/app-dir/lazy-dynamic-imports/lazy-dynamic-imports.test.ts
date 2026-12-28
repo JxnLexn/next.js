@@ -7,6 +7,16 @@ import { setupLazyDynamicImportsTests } from './lazy-dynamic-imports.util'
   () => {
     const { next, assetsContaining } = setupLazyDynamicImportsTests()
 
+    it('loads a lazy chunk on a route with an escaped underscore', async () => {
+      const browser = await next.browser('/_escaped')
+      await browser.elementByCss('#load-escaped').click()
+      await retry(async () => {
+        expect(await browser.elementByCss('#load-escaped').text()).toBe(
+          'loaded'
+        )
+      })
+    })
+
     it('activates a dynamic import over HTTP and keeps Fast Refresh working', async () => {
       const targetPath = path.join('app', 'target.tsx')
       const originalTarget = await next.readFile(targetPath)

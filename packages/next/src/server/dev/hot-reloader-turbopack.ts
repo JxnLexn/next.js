@@ -1922,7 +1922,7 @@ export async function createHotReloaderTurbopack(
               await hotReloader.ensurePage({
                 page,
                 clientOnly: false,
-                definition: undefined,
+                isApp: type === 'app',
                 url: req.url,
               })
             }
@@ -2443,14 +2443,18 @@ export async function createHotReloaderTurbopack(
             'filename' | 'bundlePath' | 'page'
           > =
             definition ??
-            (await findPagePathData(
-              projectPath,
-              inputPage,
-              nextConfig.pageExtensions,
-              opts.pagesDir,
-              opts.appDir,
-              !!nextConfig.experimental.globalNotFound
-            ))
+            // Lazy chunks carry the original app entry key. It may not match
+            // the filesystem path, e.g. /_example/page lives in %5Fexample.
+            (isApp && currentEntrypoints.app.has(inputPage)
+              ? { page: inputPage, bundlePath: `app${inputPage}`, filename: '' }
+              : await findPagePathData(
+                  projectPath,
+                  inputPage,
+                  nextConfig.pageExtensions,
+                  opts.pagesDir,
+                  opts.appDir,
+                  !!nextConfig.experimental.globalNotFound
+                ))
 
           // If the route is actually an app page route, then we should have access
           // to the app route definition, and therefore, the appPaths from it.
@@ -2779,7 +2783,7 @@ export async function createHotReloaderTurbopack(
         await hotReloader.ensurePage({
           page,
           clientOnly: false,
-          definition: undefined,
+          isApp: type === 'app',
         })
         if (type === 'app') {
           clearManifestCache(

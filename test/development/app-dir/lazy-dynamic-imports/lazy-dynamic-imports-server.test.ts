@@ -6,6 +6,11 @@ import { setupLazyDynamicImportsTests } from './lazy-dynamic-imports.util'
   () => {
     const { next, assetsContaining } = setupLazyDynamicImportsTests()
 
+    it('loads a server chunk on a route with an escaped underscore', async () => {
+      const $ = await next.render$('/_escaped/server')
+      expect($('#escaped-server').text()).toBe('loaded')
+    })
+
     it('loads instrumentation dynamic imports during startup', async () => {
       expect(
         await next.fetch('/api/lazy-import').then((res) => res.status)
